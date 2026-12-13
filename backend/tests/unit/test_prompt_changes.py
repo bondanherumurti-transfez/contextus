@@ -1,6 +1,5 @@
 """
 Unit tests for prompt-related changes:
-- _notion_quality_label()
 - generate_lead_brief() derivation logic (quality_score, scope_match, red_flags)
 - build_chat_system_prompt() out_of_scope block rendering
 - _profile_from_partial() out_of_scope handling
@@ -11,42 +10,7 @@ import pytest
 from unittest.mock import patch, AsyncMock, MagicMock
 
 from app.models import CompanyProfile, Session, Message
-from app.services.notion import _notion_quality_label
 from app.services.llm import build_chat_system_prompt, _profile_from_partial
-
-
-# ---------------------------------------------------------------------------
-# _notion_quality_label
-# ---------------------------------------------------------------------------
-
-def test_notion_label_qualified_maps_to_high():
-    assert _notion_quality_label({"qualification": "qualified"}) == "High"
-
-
-def test_notion_label_out_of_scope_maps_to_low():
-    assert _notion_quality_label({"qualification": "out_of_scope"}) == "Low"
-
-
-def test_notion_label_suspicious_maps_to_low():
-    assert _notion_quality_label({"qualification": "suspicious"}) == "Low"
-
-
-def test_notion_label_unclear_maps_to_medium():
-    assert _notion_quality_label({"qualification": "unclear"}) == "Medium"
-
-
-def test_notion_label_falls_back_to_quality_score_when_no_qualification():
-    assert _notion_quality_label({"quality_score": "high"}) == "High"
-    assert _notion_quality_label({"quality_score": "low"}) == "Low"
-
-
-def test_notion_label_default_medium_when_both_missing():
-    assert _notion_quality_label({}) == "Medium"
-
-
-def test_notion_label_qualification_takes_precedence_over_quality_score():
-    data = {"qualification": "suspicious", "quality_score": "high"}
-    assert _notion_quality_label(data) == "Low"
 
 
 # ---------------------------------------------------------------------------
