@@ -33,8 +33,8 @@ load_dotenv()
 
 EVAL_FILE = Path(__file__).parent / "contextus_eval.json"
 
-MODEL_CHAT = os.getenv("MODEL_CHAT", "anthropic/claude-sonnet-4")
-MODEL_JUDGE = os.getenv("MODEL_JUDGE", "anthropic/claude-sonnet-4")
+MODEL_CHAT = os.getenv("MODEL_CHAT", "anthropic/claude-sonnet-5.5")
+MODEL_JUDGE = os.getenv("MODEL_JUDGE", "anthropic/claude-sonnet-5.5")
 
 client = AsyncOpenAI(
     base_url="https://openrouter.ai/api/v1",

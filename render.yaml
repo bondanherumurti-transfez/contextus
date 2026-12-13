@@ -11,11 +11,11 @@ services:
       - key: OPENROUTER_API_KEY
         sync: false
       - key: MODEL_PROFILE
-        value: anthropic/claude-3-haiku
+        value: anthropic/claude-haiku-5.5
       - key: MODEL_CHAT
-        value: anthropic/claude-sonnet-4
+        value: anthropic/claude-sonnet-5.5
       - key: MODEL_BRIEF
-        value: anthropic/claude-sonnet-4
+        value: anthropic/claude-sonnet-5.5
       - key: SITE_URL
         value: https://getcontextus.dev
       - key: UPSTASH_REDIS_REST_URL

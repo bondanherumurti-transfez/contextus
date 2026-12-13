@@ -2,17 +2,20 @@ import truststore
 
 truststore.inject_into_ssl()
 
-from contextlib import asynccontextmanager
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from dotenv import load_dotenv
+import asyncio
+from contextlib import asynccontextmanager, suppress
 import logging
 import os
 
+from dotenv import load_dotenv
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
 from app.routers import crawl, session, chat, brief, waitlist, jobs, config, events, auth, portal
-from app.services.database import init_db
-from app.services.telemetry import init_telemetry, instrument_app
 from app.services.analytics import init_amplitude, shutdown_amplitude
+from app.services.database import init_db
+from app.services.llm import check_configured_models
+from app.services.telemetry import init_telemetry, instrument_app
 
 load_dotenv()
 
@@ -30,7 +33,12 @@ async def lifespan(app: FastAPI):
         logger.info("[startup] init_db complete")
     except Exception as e:
         logger.error("[startup] init_db failed: %s — continuing without Neon", e)
+    model_check_task = asyncio.create_task(check_configured_models())
     yield
+    if not model_check_task.done():
+        model_check_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await model_check_task
     shutdown_amplitude()
     logger.info("[shutdown] App shutting down")
 

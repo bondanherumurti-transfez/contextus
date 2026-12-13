@@ -647,9 +647,10 @@ uvicorn app.main:app --reload
 | `FIRECRAWL_API_KEY` | Firecrawl API key (free tier: 500 pages/mo) | No — fallback disabled if unset |
 | `HONEYCOMB_API_KEY` | Honeycomb API key for observability | No — telemetry disabled if unset |
 | `OTEL_SERVICE_NAME` | Service name for traces | No (default: `contextus-backend`) |
-| `MODEL_PROFILE` | Model for company profile generation | No (default: `anthropic/claude-3-haiku`) |
-| `MODEL_CHAT` | Model for chat responses | No (default: `anthropic/claude-sonnet-4`) |
-| `MODEL_BRIEF` | Model for lead brief generation | No (default: `anthropic/claude-sonnet-4`) |
+| `MODEL_PROFILE` | Model for company profile generation | No (default: `anthropic/claude-haiku-5.5`) |
+| `MODEL_CHAT` | Model for chat responses | No (default: `anthropic/claude-sonnet-5.5`) |
+| `MODEL_BRIEF` | Model for lead brief generation | No (default: `anthropic/claude-sonnet-5.5`) |
+| `MODEL_*_FALLBACKS` | Optional comma-separated fallback models (`MODEL_PROFILE_FALLBACKS`, `MODEL_CHAT_FALLBACKS`, `MODEL_BRIEF_FALLBACKS`) | No (default: `openai/gpt-4.1-mini,openrouter/auto`) |
 | `SITE_URL` | Site URL for OpenRouter attribution | No |
 | `ALLOWED_ORIGINS` | CORS allowed origins (comma-separated) | No |
 | `DATABASE_URL` | Neon Postgres connection string for persistent session archiving | No — archiving disabled if unset |
