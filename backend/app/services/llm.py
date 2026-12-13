@@ -1,14 +1,17 @@
-from openai import AsyncOpenAI
-import os
 import json
+import logging
+import os
 import re
 import time
-import logging
-from dotenv import load_dotenv
 from typing import AsyncIterator
+
+from dotenv import load_dotenv
+import httpx
+from openai import AsyncOpenAI, NotFoundError
 from pydantic import ValidationError
 from tenacity import retry, stop_after_attempt, wait_exponential
-from app.models import CompanyProfile, PillSuggestions, Session, LeadBrief, Chunk
+
+from app.models import Chunk, CompanyProfile, LeadBrief, PillSuggestions, Session
 from app.services.retrieval import retrieve_chunks
 from app.services.telemetry import tracer
 
@@ -50,9 +53,104 @@ def _get_client() -> AsyncOpenAI:
         )
     return client
 
-MODEL_PROFILE = os.getenv("MODEL_PROFILE", "anthropic/claude-3-haiku")
-MODEL_CHAT = os.getenv("MODEL_CHAT", "anthropic/claude-sonnet-4")
-MODEL_BRIEF = os.getenv("MODEL_BRIEF", "anthropic/claude-sonnet-4")
+DEFAULT_MODEL_PROFILE = "anthropic/claude-haiku-5.5"
+DEFAULT_MODEL_CHAT = "anthropic/claude-sonnet-5.5"
+DEFAULT_MODEL_BRIEF = "anthropic/claude-sonnet-5.5"
+LAST_RESORT_MODEL = "openrouter/auto"
+
+DEFAULT_PROFILE_FALLBACKS = ["openai/gpt-4.1-mini", LAST_RESORT_MODEL]
+DEFAULT_CHAT_FALLBACKS = ["openai/gpt-4.1-mini", LAST_RESORT_MODEL]
+DEFAULT_BRIEF_FALLBACKS = ["openai/gpt-4.1-mini", LAST_RESORT_MODEL]
+
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+MAX_OPENROUTER_MODELS = 3
+
+MODEL_PROFILE = os.getenv("MODEL_PROFILE") or DEFAULT_MODEL_PROFILE
+MODEL_CHAT = os.getenv("MODEL_CHAT") or DEFAULT_MODEL_CHAT
+MODEL_BRIEF = os.getenv("MODEL_BRIEF") or DEFAULT_MODEL_BRIEF
+
+
+def _parse_fallbacks(env_var: str, default: list[str]) -> list[str]:
+    """Parse comma-separated fallback model IDs from an env var, or return default."""
+    raw = os.getenv(env_var, "")
+    items = [item.strip() for item in raw.split(",") if item.strip()]
+    return items if items else list(default)
+
+
+def build_model_chain(primary: str, fallbacks: list[str]) -> list[str]:
+    """Build a deduplicated ordered model fallback chain ending with openrouter/auto."""
+    chain: list[str] = []
+    for candidate in [primary, *fallbacks, LAST_RESORT_MODEL]:
+        cleaned = candidate.strip() if candidate else ""
+        if cleaned and cleaned not in chain:
+            chain.append(cleaned)
+    return chain
+
+
+def _get_model_chain(role: str) -> list[str]:
+    """Return the configured fallback model chain for a given LLM role."""
+    role_map = {
+        "profile": (MODEL_PROFILE, _parse_fallbacks("MODEL_PROFILE_FALLBACKS", DEFAULT_PROFILE_FALLBACKS)),
+        "chat": (MODEL_CHAT, _parse_fallbacks("MODEL_CHAT_FALLBACKS", DEFAULT_CHAT_FALLBACKS)),
+        "brief": (MODEL_BRIEF, _parse_fallbacks("MODEL_BRIEF_FALLBACKS", DEFAULT_BRIEF_FALLBACKS)),
+    }
+    if role not in role_map:
+        raise ValueError(f"Unknown LLM role: {role}")
+    primary, fallbacks = role_map[role]
+    return build_model_chain(primary, fallbacks)
+
+
+def _as_str(val: object) -> str:
+    """Coerce optional or list LLM string fields cleanly without failing validation."""
+    if val is None:
+        return ""
+    if isinstance(val, list):
+        return "; ".join(str(item) for item in val if item is not None)
+    return str(val)
+
+
+async def _create_chat_completion(
+    primary_model: str, fallbacks: list[str], **kwargs
+) -> tuple[object, str, bool]:
+    """Execute a chat completion with OpenRouter routing and 404 model failover."""
+    chain = build_model_chain(primary_model, fallbacks)
+    last_idx = len(chain) - 1
+
+    for idx, candidate in enumerate(chain):
+        window = chain[idx : idx + MAX_OPENROUTER_MODELS]
+        call_kwargs = dict(kwargs)
+        if len(window) > 1:
+            existing_extra = call_kwargs.get("extra_body")
+            merged_extra = dict(existing_extra) if isinstance(existing_extra, dict) else {}
+            merged_extra["models"] = window
+            call_kwargs["extra_body"] = merged_extra
+
+        try:
+            response = await _get_client().chat.completions.create(
+                model=candidate, **call_kwargs
+            )
+        except NotFoundError as e:
+            logger.error(
+                "[llm] OpenRouter model '%s' returned 404 (likely retired/unavailable): %s",
+                candidate,
+                e,
+            )
+            if idx == last_idx:
+                raise
+            continue
+
+        resp_model = getattr(response, "model", None)
+        actual_model = resp_model if isinstance(resp_model, str) and resp_model else candidate
+        used_fallback = idx > 0 or actual_model != primary_model
+        if used_fallback:
+            logger.warning(
+                "[llm] Model fallback used: primary='%s' -> actual='%s'",
+                primary_model,
+                actual_model,
+            )
+        return response, actual_model, used_fallback
+
+    raise RuntimeError("Empty model chain")
 
 
 PROFILE_SYSTEM_PROMPT = """You are a business analyst. Extract company information from the website content and return a JSON object with the following structure:
@@ -248,8 +346,9 @@ async def _call_profile_model(
         if lang_hint:
             user_content = f"NOTE: Generate all pill_suggestions in '{lang_hint}' language.\n\n" + user_content
 
-        response = await _get_client().chat.completions.create(
-            model=MODEL_PROFILE,
+        response, actual_model, used_fallback = await _create_chat_completion(
+            MODEL_PROFILE,
+            _parse_fallbacks("MODEL_PROFILE_FALLBACKS", DEFAULT_PROFILE_FALLBACKS),
             messages=[
                 {"role": "system", "content": PROFILE_SYSTEM_PROMPT},
                 {"role": "user", "content": user_content},
@@ -257,6 +356,9 @@ async def _call_profile_model(
             response_format={"type": "json_object"},
             temperature=temperature,
         )
+
+        span.set_attribute("llm.model_actual", actual_model)
+        span.set_attribute("llm.fallback_used", used_fallback)
 
         content = response.choices[0].message.content
         span.set_attribute("response_length", len(content))
@@ -350,13 +452,34 @@ async def stream_chat_response(
             chat_messages.append({"role": msg["role"], "content": msg["content"]})
         chat_messages.append({"role": "user", "content": user_message})
 
-        stream = await _get_client().chat.completions.create(
-            model=MODEL_CHAT, messages=chat_messages, stream=True, temperature=0.4
+        stream, actual_model, used_fallback = await _create_chat_completion(
+            MODEL_CHAT,
+            _parse_fallbacks("MODEL_CHAT_FALLBACKS", DEFAULT_CHAT_FALLBACKS),
+            messages=chat_messages,
+            stream=True,
+            temperature=0.4,
         )
+        span.set_attribute("llm.model_actual", actual_model)
+        span.set_attribute("llm.fallback_used", used_fallback)
 
         token_count = 0
+        stream_model_checked = False
         async for chunk in stream:
-            if chunk.choices[0].delta.content:
+            if not stream_model_checked:
+                stream_model_checked = True
+                chunk_model = getattr(chunk, "model", None)
+                if isinstance(chunk_model, str) and chunk_model and chunk_model != actual_model:
+                    actual_model = chunk_model
+                    span.set_attribute("llm.model_actual", actual_model)
+                    if chunk_model != MODEL_CHAT:
+                        used_fallback = True
+                        span.set_attribute("llm.fallback_used", True)
+                        logger.warning(
+                            "[llm] Model fallback used: primary='%s' -> actual='%s'",
+                            MODEL_CHAT,
+                            actual_model,
+                        )
+            if chunk.choices and chunk.choices[0].delta.content:
                 text = chunk.choices[0].delta.content
                 token_count += 1
                 yield text
@@ -373,8 +496,9 @@ async def generate_lead_brief(session: Session) -> LeadBrief:
             [f"{msg.role.upper()}: {msg.text}" for msg in session.messages]
         )
 
-        response = await _get_client().chat.completions.create(
-            model=MODEL_BRIEF,
+        response, actual_model, used_fallback = await _create_chat_completion(
+            MODEL_BRIEF,
+            _parse_fallbacks("MODEL_BRIEF_FALLBACKS", DEFAULT_BRIEF_FALLBACKS),
             messages=[
                 {"role": "system", "content": BRIEF_SYSTEM_PROMPT},
                 {"role": "user", "content": f"Transcript:\n{transcript}"},
@@ -382,6 +506,9 @@ async def generate_lead_brief(session: Session) -> LeadBrief:
             response_format={"type": "json_object"},
             temperature=0.3,
         )
+
+        span.set_attribute("llm.model_actual", actual_model)
+        span.set_attribute("llm.fallback_used", used_fallback)
 
         content = response.choices[0].message.content
         data = extract_json(content)
@@ -407,21 +534,25 @@ async def generate_lead_brief(session: Session) -> LeadBrief:
         span.set_attribute("qualification", qualification)
         span.set_attribute("quality_score", quality_score)
 
+        metadata: dict[str, object] = {"model": actual_model}
+        if used_fallback:
+            metadata["fallback_used"] = True
+
         return LeadBrief(
             session_id=session.session_id,
             created_at=str(int(time.time())),
-            who=data.get("who", ""),
-            need=data.get("need", ""),
-            signals=data.get("signals", "") or "",
-            open_questions=data.get("open_questions", ""),
-            suggested_approach=data.get("suggested_approach", ""),
+            who=_as_str(data.get("who", "")),
+            need=_as_str(data.get("need", "")),
+            signals=_as_str(data.get("signals", "")),
+            open_questions=_as_str(data.get("open_questions", "")),
+            suggested_approach=_as_str(data.get("suggested_approach", "")),
             quality_score=quality_score,
             qualification=qualification,
-            qualification_reason=data.get("qualification_reason", ""),
+            qualification_reason=_as_str(data.get("qualification_reason", "")),
             scope_match=scope_match,
             red_flags=red_flags,
             contact=data.get("contact"),
-            metadata={"model": MODEL_BRIEF},
+            metadata=metadata,
         )
 
 
@@ -488,8 +619,9 @@ Then on a new line append exactly this token (do not explain it): WAITLIST_COMPL
 
 
 async def extract_waitlist_context(transcript: str) -> dict:
-    response = await _get_client().chat.completions.create(
-        model=MODEL_PROFILE,
+    response, _, _ = await _create_chat_completion(
+        MODEL_PROFILE,
+        _parse_fallbacks("MODEL_PROFILE_FALLBACKS", DEFAULT_PROFILE_FALLBACKS),
         messages=[
             {
                 "role": "system",
@@ -508,6 +640,71 @@ async def extract_waitlist_context(transcript: str) -> dict:
         return extract_json(response.choices[0].message.content)
     except Exception:
         return {"business_type": "", "goal": "", "agent_behavior": "", "timeline": ""}
+
+
+async def check_configured_models(timeout: float = 5.0) -> dict:
+    """Verify configured OpenRouter models are active and warn on upcoming expirations."""
+    if not os.getenv("OPENROUTER_API_KEY", "").strip():
+        return {"skipped": True, "missing": [], "expiring": []}
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as http_client:
+            resp = await http_client.get(OPENROUTER_MODELS_URL)
+            resp.raise_for_status()
+            payload = resp.json()
+
+        models_data = payload.get("data", []) if isinstance(payload, dict) else []
+        catalog = {
+            m["id"]: m
+            for m in models_data
+            if isinstance(m, dict) and isinstance(m.get("id"), str)
+        }
+
+        model_roles: dict[str, list[str]] = {}
+        for role in ("profile", "chat", "brief"):
+            for model_id in _get_model_chain(role):
+                roles = model_roles.setdefault(model_id, [])
+                if role not in roles:
+                    roles.append(role)
+
+        missing: list[dict] = []
+        expiring: list[dict] = []
+        for model_id, roles in model_roles.items():
+            if model_id not in catalog:
+                missing.append({"model": model_id, "roles": roles})
+                logger.error(
+                    "[llm] Startup check: OpenRouter model '%s' (roles=%s) is NOT in active catalog",
+                    model_id,
+                    ",".join(roles),
+                )
+            else:
+                exp = catalog[model_id].get("expiration_date")
+                if exp:
+                    expiring.append(
+                        {"model": model_id, "expiration_date": exp, "roles": roles}
+                    )
+                    logger.warning(
+                        "[llm] Startup check: OpenRouter model '%s' (roles=%s) has expiration_date=%s",
+                        model_id,
+                        ",".join(roles),
+                        exp,
+                    )
+
+        if not missing and not expiring:
+            logger.info(
+                "[llm] Startup check OK: all %d configured OpenRouter models active",
+                len(model_roles),
+            )
+
+        return {
+            "skipped": False,
+            "checked": len(model_roles),
+            "missing": missing,
+            "expiring": expiring,
+        }
+    except Exception as e:
+        logger.warning("[llm] Startup model catalog check failed (non-fatal): %s", e)
+        return {"skipped": False, "error": str(e), "missing": [], "expiring": []}
 
 
 def assess_quality_tier(chunks: list[Chunk]) -> str:
