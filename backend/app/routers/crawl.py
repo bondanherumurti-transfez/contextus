@@ -117,7 +117,6 @@ async def seed_demo_kb(background_tasks: BackgroundTasks, force: bool = False):
 class SeedRequest(BaseModel):
     url: str
     kb_id: str
-    notion_db_id: str | None = None
     allowed_origins: list[str] = []
     lang: str | None = None  # force pill language, e.g. "id"; auto-detected if omitted
 
@@ -144,7 +143,6 @@ async def seed_customer_kb(
     config = {
         "kb_id": body.kb_id,
         "url": body.url,
-        "notion_db_id": body.notion_db_id,
         "allowed_origins": body.allowed_origins,
         "token": token,
         "created_at": int(time.time()),
